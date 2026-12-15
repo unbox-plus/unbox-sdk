@@ -37,7 +37,7 @@ export {
 
 export {
   friendlyError, cartEventLabel, invalidAddressMessage,
-  ERROR_MESSAGES, CART_EVENT_LABELS, ADDRESS_FIELD,
+  ERROR_MESSAGES, RATE_LIMIT_MESSAGES, CART_EVENT_LABELS, ADDRESS_FIELD,
 } from "./errors.js";
 
 export {
