@@ -1,6 +1,6 @@
 ## Changelog
 
-### próxima versão
+### v0.6.0 — o bloqueio da API para de se multiplicar: portão, ritmo e rastreio
 
 **Nada quebrou.** Os exports e as assinaturas de 0.5.0 continuam no lugar: atualizar é só o
 `npm install`. Os campos e os códigos novos são aditivos, e sem `maxRequestsPerSecond` não há fila.
