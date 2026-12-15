@@ -126,6 +126,44 @@ com conta restrita, que não pode depender do `shopBySlug` nem aceitar `Bearer`:
 connectUnboxStore({ ...credentialsFromEnv(env), authScheme: "raw" });
 ```
 
+**`maxRequestsPerSecond` e `maxQueueWaitMs`.** A API de parceiros limita as chamadas **por api key**
+(600 por minuto, janela móvel). A chave é do parceiro, então um `next build` que estoura o limite
+bloqueia também as lojas dele que estão no ar. `maxRequestsPerSecond` é um teto por **processo** e
+por api key: as chamadas saem em fila, espaçadas `ceil(1000/n) + 2` ms entre uma saída e a próxima.
+Toda requisição conta: o `signIn`, a consulta, a mutação e cada tentativa de formato do
+`Authorization`. Todas as instâncias do processo dividem a mesma fila, e aceita fração (`0.5` = uma
+a cada ~2 s). Sem o campo, ou com valor ≤ 0, não há fila, como antes.
+
+`maxQueueWaitMs` (padrão 20000) é a espera máxima na fila. Se a espera prevista já passa disso, ou se
+o prazo vence com a chamada na fila, ela lança `UnboxError` com `code` `UNBOX_QUEUE_TIMEOUT` sem
+enviar nada. O prazo do `timeoutMs` só começa quando a chamada sai da fila.
+
+```ts
+// num build com 4 workers e um teto total de 8 chamadas/s
+connectUnboxStore({ ...credentialsFromEnv(env), authScheme: "raw", maxRequestsPerSecond: 2 });
+```
+
+**Rastreio (`UNBOX_TRACE_CALLS`).** Com a variável de ambiente apontando para um arquivo, cada
+requisição HTTP que sai acrescenta uma linha JSON:
+
+```json
+{"t":1765720000000,"pid":4242,"op":"shopBySlug","kind":"query","status":200,"code":null,"ms":183}
+```
+
+- `t`: instante do envio, em epoch ms. É o relógio de parede, que pode saltar; para medir intervalos
+  finos, compare com cuidado.
+- `op`: o primeiro campo da operação, ou `signIn`.
+- `kind`: `query`, `mutation` ou `signIn`.
+- `status`: o status HTTP; `0` em timeout ou falha de rede.
+- `code`: o código do erro, ou `null`.
+- `ms`: a duração, sem o tempo na fila.
+
+A escrita é síncrona e em append, então vários processos (os workers do build) podem dividir o mesmo
+arquivo. Nunca entram token, api key, variáveis da operação nem corpo da resposta. Uma chamada
+barrada pelo bloqueio (ver `UNBOX_RATE_LIMITED`) não vai à rede e não gera linha. O rastreio exige
+Node ≥ 20.16 (`process.getBuiltinModule`); abaixo disso fica desligado, com um aviso. Sem a variável,
+nada é feito.
+
 ### `UnboxClient` — operações de loja
 
 - **Catálogo**: `getCatalog`, `getProductBySlug`, `getProductById`, `getProductsByIds`, `getProductKit`, `getSubscribableCatalog`, `getTags`, `getSimpleInventory`
@@ -213,7 +251,8 @@ await client.createCart([{
 ### Feedback ao cliente final (PT-BR)
 
 - `friendlyError(err)` — o código do erro (`DISCOUNT_EXPIRED_ERROR`, o corpo OAuth do login por
-  código) vira frase que a pessoa entende.
+  código) vira frase que a pessoa entende. O bloqueio da API (`UNBOX_RATE_LIMITED`) e a fila
+  estourada (`UNBOX_QUEUE_TIMEOUT`) têm texto próprio, também exportado em `RATE_LIMIT_MESSAGES`.
 - `invalidAddressMessage(err)` — a Unbox diz QUAL campo do endereço recusou
   (`invalidAddressFields`); isto traduz o nome técnico para o nome do campo no formulário.
 - `cartEventLabel(type)` — os `cartEvents` (brinde ganho, cupom removido).
@@ -244,6 +283,24 @@ Toda falha da API sai como `UnboxError`, com `message` e `errors[]` (o que o Gra
   `isMissingPermissionError` para separar permissão de sessão.
 - **`isUnboxTimeout(err)`** — sem resposta no prazo. Em leitura, tente de novo; em `placeOrder`,
   **não**: o pedido pode ter nascido.
+- **`isRateLimited(err)` / `code` `UNBOX_RATE_LIMITED`** — a API de parceiros bloqueou a api key
+  por excesso de chamadas: um 403 do WAF, por ~1 min, que vale para todas as lojas do parceiro. O
+  SDK lança na hora, sem esperar e sem tentar de novo. O erro mantém a mensagem original
+  (`403 Forbidden`, `signIn: 403 Forbidden`).
+
+  Depois do primeiro bloqueio, o processo fecha um portão por 60 s. Toda chamada com a mesma chave
+  lança `UNBOX_RATE_LIMITED` sem ir à rede, porque as chamadas bloqueadas também podem contar e
+  esticar o bloqueio. Quem estava na fila do `maxRequestsPerSecond` também cai. **Não repita**: no
+  build, deixe a página falhar ou use o dado de reserva; em produção, mostre o erro.
+
+  O bloqueio é reconhecido assim: status 403, e (`errorType` com `WAF`, ou mensagem exatamente
+  `403 Forbidden`, ou corpo que não é JSON). Um 403 de autorização do GraphQL (`Unauthorized...`)
+  não é bloqueio, e o 403 `{"message":"Forbidden"}` da api key errada continua `HTTP_403`.
+- **`UNBOX_QUEUE_TIMEOUT`** — a chamada esperaria na fila do `maxRequestsPerSecond` mais que
+  `maxQueueWaitMs`. Nada foi enviado.
+- **`gql(query, variables, { mutation: true })`** marca a operação como mutação, que nunca é
+  repetida. O SDK também reconhece pelo texto (`mutation` no início), mas um comentário antes
+  engana essa regra: quem chama `gql` com mutação própria deve passar a marca.
 
 ### Webhooks
 
@@ -297,6 +354,9 @@ Estão escritas no código, ao lado de cada chamada. As que mais custaram:
   `placeOrder` como "tente de novo" — é a cobrança dupla.
 - **Mutação nunca repete por erro de auth.** "not authorized" também é o que a adquirente
   responde num cartão recusado.
+- **O limite é por api key, e o bloqueio é um 403.** A regra do WAF na frente do gateway conta
+  600 requisições em 60 s por `x-api-key` e bloqueia por ~1 min, sem `Retry-After`. Ver
+  `UNBOX_RATE_LIMITED` e `maxRequestsPerSecond`.
 - **`Authorization` aceita token puro e `Bearer`.** A doc pública diz só puro. Sem `authScheme`,
   o client mede e memoriza; com ele, o formato é fixo.
 - **Produto oculto no painel não entra em vitrine.** `catalogItems` não filtra visibilidade; o

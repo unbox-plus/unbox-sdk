@@ -1,5 +1,42 @@
 ## Changelog
 
+### próxima versão
+
+**Nada quebrou.** Os exports e as assinaturas de 0.5.0 continuam no lugar: atualizar é só o
+`npm install`. Os campos e os códigos novos são aditivos, e sem `maxRequestsPerSecond` não há fila.
+Mudou um comportamento, na seleção enxuta: veja o último item.
+
+- **O bloqueio da API virou `UNBOX_RATE_LIMITED`.** A API de parceiros bloqueia a api key por ~1 min
+  quando ela passa de 600 chamadas por minuto, e o bloqueio vale para todas as lojas do parceiro.
+  Ele chega como 403 com `403 Forbidden`. Antes, uma leitura bloqueada num processo que ainda não
+  tinha medido o formato do `Authorization` era repetida no outro formato, o que dobrava o tráfego
+  durante o bloqueio.
+  - Agora o SDK lança `UnboxError` com `code` `UNBOX_RATE_LIMITED`, na hora, sem esperar e sem
+    tentar de novo, no `gql()` e no `signIn()`. A mensagem original fica (`403 Forbidden`).
+  - Novos exports: `isRateLimited(err)` e `UNBOX_RATE_LIMITED`.
+- **Portão de 60 s.** Depois do primeiro bloqueio, o processo não chama a rede com a mesma chave por
+  60 s: toda chamada lança `UNBOX_RATE_LIMITED` na hora.
+- **`maxRequestsPerSecond` e `maxQueueWaitMs`** em `UnboxConfig` e em `connectUnboxStore`. O
+  primeiro é um teto de chamadas por segundo no processo, contando o `signIn` e cada tentativa de
+  formato. O segundo é a espera máxima na fila (padrão 20 s); passada, a chamada lança
+  `UNBOX_QUEUE_TIMEOUT` sem enviar nada.
+- **Rastreio com `UNBOX_TRACE_CALLS=<arquivo>`.** Grava uma linha JSON por requisição que sai, com
+  `t`, `pid`, `op`, `kind`, `status`, `code` e `ms`, sem segredo nenhum. Exige Node ≥ 20.16; sem a
+  variável, nada é feito.
+- **`gql(..., { mutation: true })`** marca a mutação explicitamente. Todas as mutações do SDK passam
+  a marca; a regra pelo texto continua valendo como reforço. `UnboxCustomerClient.gql` aceita a
+  mesma opção.
+- **`friendlyError`** tem texto para os dois códigos novos, também exportado em
+  `RATE_LIMIT_MESSAGES`.
+- **O 403 da api key errada não é mais repetido no outro formato.** Ele continua `HTTP_403`, mas sai
+  uma requisição só em vez de duas.
+- **Mudança de comportamento: a seleção enxuta não é mais tentada depois de bloqueio, fila estourada
+  ou timeout.** Isso vale para `orderByReferenceId`, `customerOrders` e
+  `customerOrderByReferenceId`.
+  - Antes, um timeout da consulta completa era repetido com a enxuta, e a espera total chegava a
+    30 s.
+  - Agora o erro sobe direto, como os de sessão.
+
 ### v0.5.0 — a frequência da assinatura vai para o carrinho
 
 **Nada quebrou.** Os exports e as assinaturas de 0.4.1 continuam no lugar: atualizar é só o
