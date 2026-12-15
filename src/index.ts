@@ -18,6 +18,9 @@ export {
   UnboxError,
   UNBOX_TIMEOUT,
   isUnboxTimeout,
+  UNBOX_RATE_LIMITED,
+  UNBOX_QUEUE_TIMEOUT,
+  isRateLimited,
   isMissingPermissionError,
   PLACE_ORDER_TIMEOUT_MS,
   FULFILLMENT_GROUP_DATA,
@@ -34,7 +37,7 @@ export {
 
 export {
   friendlyError, cartEventLabel, invalidAddressMessage,
-  ERROR_MESSAGES, CART_EVENT_LABELS, ADDRESS_FIELD,
+  ERROR_MESSAGES, RATE_LIMIT_MESSAGES, CART_EVENT_LABELS, ADDRESS_FIELD,
 } from "./errors.js";
 
 export {

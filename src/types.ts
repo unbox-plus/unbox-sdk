@@ -26,6 +26,15 @@ export interface UnboxConfig {
    *  antes da primeira mutação, sem repetir no outro formato e sem ler nem gravar o formato
    *  memorizado do processo. Vazio: o comportamento de sempre, que mede e memoriza (ver gql()). */
   authScheme?: "raw" | "bearer";
+  /** Teto de requisições HTTP por segundo, por PROCESSO e por api key (toda instância do processo
+   *  divide a mesma fila). Conta toda saída: signIn, consulta, mutação e cada tentativa de formato.
+   *  As chamadas saem em fila, espaçadas de `ceil(1000/n) + 2` ms. Vazio (ou ≤ 0): sem fila, como
+   *  sempre foi. Aceita fração (0.5 = uma a cada ~2 s). */
+  maxRequestsPerSecond?: number;
+  /** Espera máxima na fila do `maxRequestsPerSecond` (ms). Default: 20000. Passado isso (ou se a
+   *  espera prevista já passa disso na entrada), lança `UnboxError` com `code`
+   *  `UNBOX_QUEUE_TIMEOUT`, sem enviar nada. */
+  maxQueueWaitMs?: number;
 }
 
 export interface ProductVariant {

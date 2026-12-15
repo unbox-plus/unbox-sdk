@@ -45,9 +45,9 @@ export class UnboxCustomerClient {
 
   /** Toda consulta da área do cliente passa por aqui: mesmo transporte do client de loja
    *  (incluindo prazo, formato do Authorization e a regra de não repetir mutação), mais o
-   *  `x-customer-token`. */
-  async gql<T = any>(query: string, variables: Record<string, any> = {}): Promise<T> {
-    return this.loja.gql<T>(query, variables, { customerToken: this.customerToken });
+   *  `x-customer-token`. `opts.mutation` marca a operação como mutação (ver `UnboxClient.gql`). */
+  async gql<T = any>(query: string, variables: Record<string, any> = {}, opts: { mutation?: boolean } = {}): Promise<T> {
+    return this.loja.gql<T>(query, variables, { customerToken: this.customerToken, mutation: opts.mutation });
   }
 
   // --------------------------------------------------------------------- conta
@@ -70,7 +70,7 @@ export class UnboxCustomerClient {
     const entrada: Record<string, any> = {};
     if (input.reuseDataBetweenShops !== undefined) entrada.reuseDataBetweenShops = input.reuseDataBetweenShops;
     if (input.receiveNewOrderEmail !== undefined) entrada.metafields = { receiveNewOrderEmail: input.receiveNewOrderEmail };
-    const d = await this.gql<{ updateCustomerAccount: any }>(q, { i: entrada });
+    const d = await this.gql<{ updateCustomerAccount: any }>(q, { i: entrada }, { mutation: true });
     return d.updateCustomerAccount;
   }
 
@@ -200,15 +200,15 @@ export class UnboxCustomerClient {
 
   /** Pausar/retomar assinatura (toggle — valida ao vivo: customerTogglePauseRecurringOrder). */
   pause(recurringOrderId: string) {
-    return this.gql(`mutation($id:String!){customerTogglePauseRecurringOrder(recurringOrderId:$id){${RECURRING_FIELDS}}}`, { id: recurringOrderId });
+    return this.gql(`mutation($id:String!){customerTogglePauseRecurringOrder(recurringOrderId:$id){${RECURRING_FIELDS}}}`, { id: recurringOrderId }, { mutation: true });
   }
   /** Adiar / pular o próximo ciclo. */
   skipNextCycle(recurringOrderId: string) {
-    return this.gql(`mutation($id:String!){customerSkipNextRecurringOrderCycle(recurringOrderId:$id){${RECURRING_FIELDS}}}`, { id: recurringOrderId });
+    return this.gql(`mutation($id:String!){customerSkipNextRecurringOrderCycle(recurringOrderId:$id){${RECURRING_FIELDS}}}`, { id: recurringOrderId }, { mutation: true });
   }
   /** Cancelar assinatura. */
   cancel(recurringOrderId: string) {
-    return this.gql(`mutation($id:String!){customerCancelRecurringOrder(recurringOrderId:$id){${RECURRING_FIELDS}}}`, { id: recurringOrderId });
+    return this.gql(`mutation($id:String!){customerCancelRecurringOrder(recurringOrderId:$id){${RECURRING_FIELDS}}}`, { id: recurringOrderId }, { mutation: true });
   }
   /** Trocar itens/quantidade. Produto comum vai com `productId`/`variantId`; item de KIT vai só com
    *  `productKitId` e `productKitItemsConfigurations` (o SDK descarta `productId`/`variantId` se vierem). */
@@ -223,18 +223,18 @@ export class UnboxCustomerClient {
       ...x,
       skipNextCycle: x.skipNextCycle ?? false,
     }));
-    return this.gql(q, { i: { recurringOrderId, recurringOrderItems } });
+    return this.gql(q, { i: { recurringOrderId, recurringOrderItems } }, { mutation: true });
   }
   /** Trocar cartão da assinatura. */
   updateCard(recurringOrderId: string, card: { holderName: string; cardNumber: string; expirationMonth: string; expirationYear: string; securityCode: string }) {
     const q = `mutation($i:UpdateRecurringOrderCreditCardInput!){customerUpdateRecurringOrderCreditCard(input:$i){${RECURRING_FIELDS}}}`;
-    return this.gql(q, { i: { recurringOrderId, creditCardData: card } });
+    return this.gql(q, { i: { recurringOrderId, creditCardData: card } }, { mutation: true });
   }
   /** Trocar endereço de entrega da assinatura. */
   updateAddress(recurringOrderId: string, shippingAddress: AddressInput) {
     const q = `mutation($i:UpdateRecurringOrderShippingAddressInput!){customerUpdateRecurringOrderShippingAddress(input:$i){
       _id postal address1 number neighborhood city region fullName }}`;
-    return this.gql(q, { i: { recurringOrderId, shippingAddress: { country: "BR", ...shippingAddress } } });
+    return this.gql(q, { i: { recurringOrderId, shippingAddress: { country: "BR", ...shippingAddress } } }, { mutation: true });
   }
 
   // ------------------------------------------------------------------ endereços
@@ -264,14 +264,14 @@ export class UnboxCustomerClient {
       _id alias fullName postal address1 number neighborhood city region isShippingDefault isBillingDefault }}`;
     const { _id, trackByMobile, ...campos } = address;
     void _id; void trackByMobile;
-    const d = await this.gql<{ upsertCustomerAddressBook: any }>(q, { i: { country: "BR", ...campos } });
+    const d = await this.gql<{ upsertCustomerAddressBook: any }>(q, { i: { country: "BR", ...campos } }, { mutation: true });
     return d.upsertCustomerAddressBook;
   }
 
   /** Remove endereços do address book pelos ids. */
   async deleteAddresses(ids: string[]): Promise<any> {
     const q = `mutation($i:DeleteCustomerAddressBooksInput!){ deleteCustomerAddressBooks(input:$i){ _id } }`;
-    const d = await this.gql<{ deleteCustomerAddressBooks: any }>(q, { i: { addressBooksIds: ids } });
+    const d = await this.gql<{ deleteCustomerAddressBooks: any }>(q, { i: { addressBooksIds: ids } }, { mutation: true });
     return d.deleteCustomerAddressBooks;
   }
 }

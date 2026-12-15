@@ -34,6 +34,12 @@ import type {
   PaymentLinkConstraints, PaymentLinkItemInput, DeviceInput, SimpleInventoryInfo, ProductKit,
 } from "./types.js";
 import { withLeanSelection, normalizeThumbnails, KIT_ITEM, ITEM_IMAGES, DETAILED_SUMMARY, SHIPPING_AND_TRACKING } from "./order.js";
+import {
+  UNBOX_RATE_LIMITED, UNBOX_QUEUE_TIMEOUT, isNoRetryError, acquire, closeGate, gateRemainingMs,
+  intervalFor, markSent, queueWaitFor, operationName, tracePath, writeTrace, type TraceLine,
+} from "./rate-limit.js";
+
+export { UNBOX_RATE_LIMITED, UNBOX_QUEUE_TIMEOUT, isRateLimited } from "./rate-limit.js";
 
 // Campos de kit (só nas consultas de edição/PDP de kit; o `getCatalog` não os pede, para manter a carga).
 const KIT_FIELDS = "requiredPicksPerGroup kitGroupDescription relatedInfo{title highlightLabel showUnitPrice}";
@@ -176,11 +182,67 @@ function onlyVisibles<T extends { nodes?: any[]; totalCount?: number }>(conn: T)
   };
 }
 
-/** Erro que indica formato de Authorization rejeitado (gateway de parceiros). */
+/** Erro que indica formato de Authorization rejeitado (gateway de parceiros). Sem `403`: é o status
+ *  do bloqueio do WAF, e casá-lo repetia no outro formato toda leitura bloqueada, dobrando o
+ *  tráfego justamente durante o bloqueio. O bloqueio é reconhecido antes (ver isWafBlock). */
 function isAuthSchemeError(errors: any[]): boolean {
   const msg = errors.map((e: any) => `${e.errorType ?? ""} ${e.message ?? ""}`).join(" ").toUpperCase();
-  return /UNAUTHORIZED|NOT AUTHORIZED|ACCESS_DENIED|UNAUTHENTICATED|INVALID TOKEN|401|403/.test(msg);
+  return /UNAUTHORIZED|NOT AUTHORIZED|ACCESS_DENIED|UNAUTHENTICATED|INVALID TOKEN|401/.test(msg);
 }
+
+/**
+ * BLOQUEIO DO WAF (regra `RateLimitPerApiKey` na frente do gateway de parceiros). Ação `Block` sem
+ * resposta própria: chega como HTTP 403 com `errors[].message = "403 Forbidden"` (o log do build
+ * mostra exatamente isso, e só o caminho de `errors[]` escreve assim), possivelmente com um
+ * `errorType` do WAF. Reconhecido quando o status é 403 E:
+ *  - o `errorType` contém `WAF`; OU
+ *  - a mensagem, sem espaços nas pontas, é exatamente `403 Forbidden`; OU
+ *  - o corpo não é JSON (ou veio vazio).
+ * Um 403 com `errorType` `Unauthorized*` é recusa de autorização do GraphQL, não bloqueio. Um 403
+ * JSON sem `errors[]` (`{"message":"Forbidden"}`, api key errada) continua `HTTP_403`.
+ */
+function isWafBlock(status: number, json: any): boolean {
+  if (status !== 403) return false;
+  if (json === undefined) return true;
+  const errs: any[] = Array.isArray(json?.errors) ? json.errors : [];
+  if (!errs.length) return false;
+  if (errs.some((e) => /^unauthorized/i.test(String(e?.errorType ?? "")))) return false;
+  if (errs.some((e) => /WAF/i.test(String(e?.errorType ?? "")))) return true;
+  return errs.some((e) => String(e?.message ?? "").trim() === "403 Forbidden");
+}
+
+/** `UnboxError` do bloqueio: mantém o texto e os campos originais (o `errorType` do WAF inclusive) e
+ *  põe `UNBOX_RATE_LIMITED` em `extensions.code`, que é o que o getter `code` lê primeiro. */
+function rateLimitedError(status: number, json: any, text: string, prefix = ""): UnboxError {
+  const errs: any[] = Array.isArray(json?.errors) && json.errors.length ? json.errors : [];
+  if (!errs.length) {
+    const base = httpError(status, text, prefix);
+    return new UnboxError(base.message, [{ message: `HTTP ${status}`, extensions: { code: UNBOX_RATE_LIMITED, status } }]);
+  }
+  const [first, ...rest] = errs;
+  const marked = { ...first, extensions: { ...(first?.extensions ?? {}), code: UNBOX_RATE_LIMITED, status } };
+  return new UnboxError(`${prefix}${errs.map((e: any) => e?.message).join(" | ")}`, [marked, ...rest]);
+}
+
+/** Erro do portão fechado: a chamada nem saiu. */
+function gateError(apiKeyRemainingMs: number, prefix = ""): UnboxError {
+  const s = Math.ceil(apiKeyRemainingMs / 1000);
+  const msg = `${prefix}403 Forbidden (api key bloqueada pela API de parceiros; o SDK não chama a rede por mais ${s} s)`;
+  return new UnboxError(msg, [{ message: "403 Forbidden", extensions: { code: UNBOX_RATE_LIMITED } }]);
+}
+
+function limiterError(code: string): Error {
+  if (code === UNBOX_RATE_LIMITED) {
+    return new UnboxError("403 Forbidden (api key bloqueada pela API de parceiros enquanto a chamada esperava a vez)", [
+      { message: "403 Forbidden", extensions: { code: UNBOX_RATE_LIMITED } },
+    ]);
+  }
+  return new UnboxError("a chamada esperaria a vez por mais que maxQueueWaitMs: não foi enviada", [
+    { message: UNBOX_QUEUE_TIMEOUT, extensions: { code: UNBOX_QUEUE_TIMEOUT } },
+  ]);
+}
+
+type Sent = { status: number; text: string; json: any };
 
 /** Formato do Authorization que o gateway aceitou. É propriedade da API, não da instância, e o
  *  `getStoreClient()` da loja (ver store.ts) cria um UnboxClient NOVO a cada request: guardado no
@@ -194,6 +256,8 @@ export class UnboxClient {
   language: string;
   timeoutMs: number;
   authScheme: "raw" | "bearer" | undefined;
+  maxRequestsPerSecond: number | undefined;
+  maxQueueWaitMs: number;
   token: string | null = null;
 
   constructor(cfg: UnboxConfig) {
@@ -203,6 +267,59 @@ export class UnboxClient {
     this.language = cfg.language ?? DEFAULTS.language;
     this.timeoutMs = cfg.timeoutMs ?? 15000;
     this.authScheme = cfg.authScheme;
+    this.maxRequestsPerSecond = cfg.maxRequestsPerSecond;
+    this.maxQueueWaitMs = queueWaitFor(cfg.maxQueueWaitMs);
+  }
+
+  /**
+   * TODA requisição HTTP sai daqui (signIn, consulta, mutação, cada tentativa de formato). Na ordem:
+   * portão, fila do `maxRequestsPerSecond`, portão de novo (pode ter fechado na espera), prazo do
+   * fetch (criado só agora, para não correr na fila), envio, e a linha do rastreio. A resposta de
+   * bloqueio fecha o portão da chave; quem chama lança o erro.
+   */
+  private async send(kind: TraceLine["kind"], op: string, init: { headers: Record<string, string>; body: string }, timeoutMs: number, prefix = ""): Promise<Sent> {
+    const key = this.partnerApiKey;
+    let rest = gateRemainingMs(key);
+    if (rest > 0) throw gateError(rest, prefix);
+    const interval = intervalFor(this.maxRequestsPerSecond);
+    if (interval !== null) await acquire(key, interval, this.maxQueueWaitMs, limiterError);
+    rest = gateRemainingMs(key);
+    if (rest > 0) throw gateError(rest, prefix);
+
+    if (interval !== null) markSent(key);
+    const trace = tracePath();
+    const t = Date.now();
+    const t0 = performance.now();
+    const line = (status: number, code: string | null) => {
+      if (trace) writeTrace(trace, { t, pid: (globalThis as any).process?.pid ?? 0, op, kind, status, code, ms: Math.round(performance.now() - t0) });
+    };
+    let res: Response;
+    let text: string;
+    try {
+      res = await fetch(this.partnerGqlUrl, { method: "POST", ...init, signal: AbortSignal.timeout(timeoutMs) });
+      text = await res.text().catch(() => "");
+    } catch (e: any) {
+      // Timeout vira um UnboxError reconhecível (código TIMEOUT). Quem chama decide o que fazer:
+      // em leitura, tanto faz; em placeOrder, é a diferença entre "tente de novo" e "NÃO pague de novo".
+      if (e?.name === "TimeoutError" || e?.name === "AbortError") {
+        line(0, UNBOX_TIMEOUT);
+        throw new UnboxError(UNBOX_TIMEOUT, [{ message: UNBOX_TIMEOUT }]);
+      }
+      line(0, null);
+      throw e;
+    }
+    const json = parseJson(text);
+    let code: string | null;
+    if (isWafBlock(res.status, json)) {
+      closeGate(key);
+      code = UNBOX_RATE_LIMITED;
+    } else {
+      const first = json?.errors?.[0];
+      code = first?.extensions?.code ?? first?.errorType ?? (res.ok && json !== undefined ? null : `HTTP_${res.status}`);
+      if (typeof code !== "string" || !code) code = null;
+    }
+    line(res.status, code);
+    return { status: res.status, text, json };
   }
 
   // -------------------------------------------------------------------- auth
@@ -213,30 +330,21 @@ export class UnboxClient {
    */
   async signIn(username: string, password: string): Promise<string> {
     const q = `mutation($i:SignInInput!){ signIn(input:$i){ access_token id_token } }`;
-    let res: Response;
-    let text: string;
-    try {
-      res = await fetch(this.partnerGqlUrl, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "x-api-key": this.partnerApiKey,
-        },
-        body: JSON.stringify({ query: q, variables: { i: { username, password } } }),
-        signal: AbortSignal.timeout(this.timeoutMs),
-      });
-      text = await res.text();
-    } catch (e: any) {
-      if (e?.name === "TimeoutError" || e?.name === "AbortError") throw new UnboxError(UNBOX_TIMEOUT, [{ message: UNBOX_TIMEOUT }]);
-      throw e;
-    }
-    const json = parseJson(text);
+    const res = await this.send("signIn", "signIn", {
+      headers: {
+        "Content-Type": "application/json",
+        "x-api-key": this.partnerApiKey,
+      },
+      body: JSON.stringify({ query: q, variables: { i: { username, password } } }),
+    }, this.timeoutMs, "signIn: ");
+    const { text, json } = res;
+    if (isWafBlock(res.status, json)) throw rateLimitedError(res.status, json, text, "signIn: ");
     if (json?.errors?.length) {
       throw new UnboxError(`signIn: ${json.errors.map((e: any) => e.message).join(" | ")}`, json.errors);
     }
     // Prefixo "signIn: " também aqui: é por ele que quem chama separa falha de login de falha da
     // operação, já que dentro de withStoreClient o signIn acontece no mesmo fluxo da chamada.
-    if (!res.ok || json === undefined) throw httpError(res.status, text, "signIn: ");
+    if (res.status < 200 || res.status > 299 || json === undefined) throw httpError(res.status, text, "signIn: ");
     const token = json.data?.signIn?.access_token;
     if (!token) throw new UnboxError("signIn sem access_token");
     this.token = token;
@@ -271,19 +379,32 @@ export class UnboxClient {
    *
    * HTTP DE ERRO SEM `errors[]` (403 da api key, HTML de 502) lança `UnboxError` com `code`
    * `HTTP_<status>`, em vez de devolver `undefined` em silêncio (ver httpError).
+   *
+   * BLOQUEIO DA API (`UNBOX_RATE_LIMITED`, ver isWafBlock) lança na hora: sem espera, sem nova
+   * tentativa, sem medir o formato, e fecha o portão da chave por 60 s (ver rate-limit.ts).
+   *
+   * `opts.mutation` marca a operação como mutação (que nunca repete). A regex no texto continua
+   * como rede de segurança: qualquer um dos dois marca.
    */
   async gql<T = any>(
     query: string,
     variables: Record<string, any> = {},
-    opts: { token?: string; customerToken?: string; timeoutMs?: number } = {},
+    opts: { token?: string; customerToken?: string; timeoutMs?: number; mutation?: boolean } = {},
   ): Promise<T> {
     const token = opts.token ?? this.token;
     if (!token) throw new UnboxError("sem token da loja: chame signIn() ou setToken()");
-    const isMutation = /^\s*mutation\b/.test(query);
+    const isMutation = opts.mutation === true || /^\s*mutation\b/.test(query);
     const fixed = this.authScheme;
     if (isMutation && !fixed && !acceptedScheme) {
-      await this.gql(`query{ shopBySlug{ _id } }`, {}, { token }).catch(() => null);
+      // A medição é descartável, mas o bloqueio, a fila estourada e o prazo vencido não: engolidos,
+      // a mutação sairia logo depois contra a chave bloqueada.
+      await this.gql(`query{ shopBySlug{ _id } }`, {}, { token }).catch((e) => {
+        if (isNoRetryError(e)) throw e;
+        return null;
+      });
     }
+    const op = operationName(query);
+    const kind = isMutation ? "mutation" : "query";
     const attempt = async (scheme: "bearer" | "raw"): Promise<{ json: any; httpFailure?: UnboxError }> => {
       const headers: Record<string, string> = {
         "Content-Type": "application/json",
@@ -292,24 +413,12 @@ export class UnboxClient {
         Authorization: scheme === "raw" ? String(token) : `Bearer ${token}`,
       };
       if (opts.customerToken) headers["x-customer-token"] = opts.customerToken;
-      let res: Response;
-      try {
-        res = await fetch(this.partnerGqlUrl, {
-          method: "POST",
-          headers,
-          body: JSON.stringify({ query, variables }),
-          signal: AbortSignal.timeout(opts.timeoutMs ?? this.timeoutMs),
-        });
-      } catch (e: any) {
-        // Timeout vira um UnboxError reconhecível (código TIMEOUT). Quem chama decide o que fazer:
-        // em leitura, tanto faz; em placeOrder, é a diferença entre "tente de novo" e "NÃO pague de novo".
-        if (e?.name === "TimeoutError" || e?.name === "AbortError") throw new UnboxError(UNBOX_TIMEOUT, [{ message: UNBOX_TIMEOUT }]);
-        throw e;
-      }
-      const text = await res.text().catch(() => "");
-      const json = parseJson(text);
+      const res = await this.send(kind, op, { headers, body: JSON.stringify({ query, variables }) }, opts.timeoutMs ?? this.timeoutMs);
+      const { text, json } = res;
+      // Antes de tudo, e em especial antes da medição do formato: o bloqueio nunca repete.
+      if (isWafBlock(res.status, json)) throw rateLimitedError(res.status, json, text);
       if (json?.errors?.length) return { json };
-      if (!res.ok || json === undefined) {
+      if (res.status < 200 || res.status > 299 || json === undefined) {
         // Vira `errors[]` para seguir o mesmo caminho dos erros do GraphQL (inclusive a medição
         // do formato, que já repetia com "HTTP 401" no texto); a mensagem longa sai no throw.
         const httpFailure = httpError(res.status, text);
@@ -519,7 +628,7 @@ export class UnboxClient {
       maxOrderQuantityFailures{maxOrderQuantity quantity} }}`;
     const d = await this.gql<{ createCart: any }>(q, { i: {
       items: items.map(cartItemPayload),
-    } });
+    } }, { mutation: true });
     const r = d.createCart;
     // Obs.: o servidor SOBRESCREVE o preço com o do catálogo; incorrectPriceFailures vem vazio na
     // prática (ver types.ts). Mantido só como aviso defensivo — quantidade min/max sim pode falhar.
@@ -541,7 +650,7 @@ export class UnboxClient {
     const d = await this.gql<{ addCartItems: any }>(q, { i: {
       cartId, cartToken,
       items: items.map(cartItemPayload),
-    } });
+    } }, { mutation: true });
     return d.addCartItems;
   }
 
@@ -549,7 +658,7 @@ export class UnboxClient {
   async updateItemQuantity(cartId: string, cartToken: string, cartItemId: string, quantity: number): Promise<any> {
     const q = `mutation($i:UpdateCartItemsQuantityInput!){ updateCartItemsQuantity(input:$i){
       cart{ _id totalItemQuantity } cartEvents{type data} }}`;
-    const d = await this.gql<{ updateCartItemsQuantity: any }>(q, { i: { cartId, cartToken, items: [{ cartItemId, quantity }] } });
+    const d = await this.gql<{ updateCartItemsQuantity: any }>(q, { i: { cartId, cartToken, items: [{ cartItemId, quantity }] } }, { mutation: true });
     return d.updateCartItemsQuantity;
   }
 
@@ -578,7 +687,7 @@ export class UnboxClient {
     }
     const q = `mutation($i:UpdateCartInput!){ updateCart(input:$i){
       cart{ _id recurringItemsFrequencyId } cartEvents{type data} }}`;
-    const d = await this.gql<{ updateCart: CartRecurringFrequencyResult }>(q, { i: { cartId, cartToken, recurringItemsFrequencyId } });
+    const d = await this.gql<{ updateCart: CartRecurringFrequencyResult }>(q, { i: { cartId, cartToken, recurringItemsFrequencyId } }, { mutation: true });
     return d.updateCart;
   }
 
@@ -586,7 +695,7 @@ export class UnboxClient {
   async removeCartItems(cartId: string, cartToken: string, cartItemIds: string[]): Promise<any> {
     const q = `mutation($i:RemoveCartItemsInput!){ removeCartItems(input:$i){
       cart{ _id totalItemQuantity } cartEvents{type data} }}`;
-    const d = await this.gql<{ removeCartItems: any }>(q, { i: { cartId, cartToken, cartItemIds } });
+    const d = await this.gql<{ removeCartItems: any }>(q, { i: { cartId, cartToken, cartItemIds } }, { mutation: true });
     return d.removeCartItems;
   }
 
@@ -616,7 +725,7 @@ export class UnboxClient {
   async setEmailOnCart(cartId: string, cartToken: string, email: string): Promise<any> {
     const q = `mutation($i:SetEmailOnAnonymousCartInput!){ setEmailOnAnonymousCart(input:$i){
       cart{_id email} }}`;
-    const d = await this.gql<{ setEmailOnAnonymousCart: any }>(q, { i: { cartId, cartToken, email } });
+    const d = await this.gql<{ setEmailOnAnonymousCart: any }>(q, { i: { cartId, cartToken, email } }, { mutation: true });
     return d.setEmailOnAnonymousCart;
   }
 
@@ -625,7 +734,7 @@ export class UnboxClient {
       cart{checkout{fulfillmentGroups{_id}}} }}`;
     const d = await this.gql<{ setShippingAddressOnCart: any }>(q, {
       i: { cartId, cartToken, address: { country: "BR", ...address } },
-    });
+    }, { mutation: true });
     return d.setShippingAddressOnCart.cart.checkout.fulfillmentGroups[0]._id;
   }
 
@@ -643,7 +752,7 @@ export class UnboxClient {
       cart{checkout{fulfillmentGroups{_id availableFulfillmentOptions{
         price{amount displayAmount} discountPrice{displayAmount}
         fulfillmentMethod{_id name displayName daysToDeliver}}}}} }}`;
-    const d = await this.gql<{ updateFulfillmentOptionsForGroup: any }>(q, { i: { cartId, cartToken, fulfillmentGroupId } });
+    const d = await this.gql<{ updateFulfillmentOptionsForGroup: any }>(q, { i: { cartId, cartToken, fulfillmentGroupId } }, { mutation: true });
     const groups = d.updateFulfillmentOptionsForGroup.cart.checkout.fulfillmentGroups;
     const fg = groups.find((g: any) => g._id === fulfillmentGroupId) ?? groups[0];
     return fg.availableFulfillmentOptions ?? [];
@@ -652,7 +761,7 @@ export class UnboxClient {
   async applyDiscount(cartId: string, cartToken: string, discountCode: string): Promise<any> {
     const q = `mutation($i:ApplyDiscountCodeToCartInput!){ applyDiscountCodeToCart(input:$i){
       cart{_id checkout{summary{discountTotal{displayAmount} total{amount displayAmount}}}} cartEvents{type data} }}`;
-    const d = await this.gql<{ applyDiscountCodeToCart: any }>(q, { i: { cartId, token: cartToken, discountCode } });
+    const d = await this.gql<{ applyDiscountCodeToCart: any }>(q, { i: { cartId, token: cartToken, discountCode } }, { mutation: true });
     return d.applyDiscountCodeToCart;
   }
 
@@ -670,7 +779,7 @@ export class UnboxClient {
   async removeDiscount(cartId: string, cartToken: string, discountId: string): Promise<any> {
     const q = `mutation($i:RemoveDiscountCodeFromCartInput!){ removeDiscountCodeFromCart(input:$i){
       cart{checkout{summary{discountTotal{displayAmount} total{amount displayAmount}}}} cartEvents{type data} }}`;
-    const d = await this.gql<{ removeDiscountCodeFromCart: any }>(q, { i: { cartId, token: cartToken, discountId } });
+    const d = await this.gql<{ removeDiscountCodeFromCart: any }>(q, { i: { cartId, token: cartToken, discountId } }, { mutation: true });
     return d.removeDiscountCodeFromCart;
   }
 
@@ -680,7 +789,7 @@ export class UnboxClient {
       cart{
         items{edges{node{productConfiguration{productId productVariantId} title variantTitle price{amount} quantity addedAt thumbnail isDiscountedBonusItem ${KIT_ITEM}}}}
         checkout{summary{itemTotal{displayAmount} discountTotal{displayAmount} fulfillmentTotal{displayAmount} total{amount displayAmount}}}} }}`;
-    const d = await this.gql<{ selectFulfillmentOptionForGroup: any }>(q, { i: { cartId, cartToken, fulfillmentGroupId, fulfillmentMethodId } });
+    const d = await this.gql<{ selectFulfillmentOptionForGroup: any }>(q, { i: { cartId, cartToken, fulfillmentGroupId, fulfillmentMethodId } }, { mutation: true });
     return d.selectFulfillmentOptionForGroup.cart;
   }
 
@@ -778,7 +887,7 @@ export class UnboxClient {
         recurringOrderId generatedNewRecurringOrder
         payments{method{name} status{status} captureErrorMessage
           data{__typename ... on UnboxPayPaymentData{qrCode paymentRecord redirectUrl numberOfInstallments}}}} }}`;
-    const d = await this.gql<{ placeOrder: any }>(q, { i: input }, { timeoutMs: PLACE_ORDER_TIMEOUT_MS });
+    const d = await this.gql<{ placeOrder: any }>(q, { i: input }, { timeoutMs: PLACE_ORDER_TIMEOUT_MS, mutation: true });
     return d.placeOrder;
   }
 
@@ -827,7 +936,7 @@ export class UnboxClient {
   /** Storefront pede OTP por e-mail. O captcha é injetado na borda do gateway. */
   async requestCustomerOtp(email: string): Promise<boolean> {
     const q = `mutation($i:CustomerOTPRequestInput!){ customerOTPRequest(input:$i){success} }`;
-    const d = await this.gql<{ customerOTPRequest: { success: boolean } }>(q, { i: { email } });
+    const d = await this.gql<{ customerOTPRequest: { success: boolean } }>(q, { i: { email } }, { mutation: true });
     return d.customerOTPRequest.success;
   }
 
@@ -836,7 +945,7 @@ export class UnboxClient {
   async customerSignIn(email: string, otp: string): Promise<{ accessToken: string; firstAccess: boolean }> {
     const q = `mutation($i:CustomerPasswordlessSignInInput){ customerPasswordlessSignIn(input:$i){
       accessToken idToken firstAccess newShopSignIn }}`;
-    const d = await this.gql<{ customerPasswordlessSignIn: any }>(q, { i: { email, otp } });
+    const d = await this.gql<{ customerPasswordlessSignIn: any }>(q, { i: { email, otp } }, { mutation: true });
     return { accessToken: d.customerPasswordlessSignIn.accessToken, firstAccess: d.customerPasswordlessSignIn.firstAccess };
   }
 
@@ -878,7 +987,7 @@ export class UnboxClient {
       items: input.items,
       constraints: input.constraints,
       metadata: input.customerData ? { customerData: input.customerData } : undefined,
-    } });
+    } }, { mutation: true });
     return d.createPaymentLink;
   }
 
@@ -895,7 +1004,7 @@ export class UnboxClient {
   async createCartByTemplate(cartTemplateId: string): Promise<CartResult> {
     const q = `mutation($i:CreateCartByTemplateInput!){ createCartByTemplate(input:$i){
       token cart{ _id totalItemQuantity checkout{summary{total{amount displayAmount}}} } }}`;
-    const d = await this.gql<{ createCartByTemplate: any }>(q, { i: { shopId: this.shopId, cartTemplateId } });
+    const d = await this.gql<{ createCartByTemplate: any }>(q, { i: { shopId: this.shopId, cartTemplateId } }, { mutation: true });
     const r = d.createCartByTemplate;
     return { cartId: r.cart._id, cartToken: r.token, cart: r.cart };
   }
@@ -905,7 +1014,7 @@ export class UnboxClient {
   async subscribeWebhook(eventType: string, endpoint: string): Promise<any> {
     const q = `mutation($i:SubscribeToWebhookInput){ subscribeToWebhook(input:$i){
       _id eventType endpoint secret createdAt }}`;
-    const d = await this.gql<{ subscribeToWebhook: any }>(q, { i: { eventType, endpoint } });
+    const d = await this.gql<{ subscribeToWebhook: any }>(q, { i: { eventType, endpoint } }, { mutation: true });
     return d.subscribeToWebhook;
   }
 

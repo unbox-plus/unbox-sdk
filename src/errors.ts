@@ -9,6 +9,14 @@
 // Use friendlyError() no catch das chamadas e cartEventLabel() ao renderizar o carrinho.
 
 import { UnboxError } from "./client.js";
+import { UNBOX_RATE_LIMITED, UNBOX_QUEUE_TIMEOUT } from "./rate-limit.js";
+
+/** Texto para o bloqueio da API (`UNBOX_RATE_LIMITED`) e para a fila do `maxRequestsPerSecond`
+ *  estourada (`UNBOX_QUEUE_TIMEOUT`). Sem eles o cliente leria "403 Forbidden" ou o fallback. */
+export const RATE_LIMIT_MESSAGES: Record<string, string> = {
+  [UNBOX_RATE_LIMITED]: "Muitos acessos à loja neste momento. Aguarde um minuto e tente de novo.",
+  [UNBOX_QUEUE_TIMEOUT]: "A loja está demorando para responder. Tente de novo em instantes.",
+};
 
 /** Código de erro (json.errors[].message) → mensagem amigável ao cliente. */
 export const ERROR_MESSAGES: Record<string, string> = {
@@ -73,6 +81,9 @@ export function friendlyError(err: unknown): string {
     const o = err as any;
     raw = o.errors?.[0]?.message ?? o.message ?? String(err);
   } else raw = String(err);
+  // Por `code`, antes de tudo: a mensagem do bloqueio é "403 Forbidden", que não casa com nada abaixo.
+  const code = (err as any)?.code;
+  if (typeof code === "string" && RATE_LIMIT_MESSAGES[code]) return RATE_LIMIT_MESSAGES[code];
   // O corpo OAuth do login por código não casa com nenhum CÓDIGO_ERRO: testar antes do dicionário.
   for (const [rx, msg] of OAUTH_ERRORS) if (rx.test(raw)) return msg;
   if (ERROR_MESSAGES[raw]) return ERROR_MESSAGES[raw];
