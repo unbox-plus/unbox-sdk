@@ -288,7 +288,8 @@ Toda falha da API sai como `UnboxError`, com `message` e `errors[]` (o que o Gra
   SDK lança na hora, sem esperar e sem tentar de novo. O erro mantém a mensagem original
   (`403 Forbidden`, `signIn: 403 Forbidden`).
 
-  Depois do primeiro bloqueio, o processo fecha um portão por 60 s. Toda chamada com a mesma chave
+  Depois do primeiro bloqueio, o processo fecha um portão por 60 s (fixo, sem opção para mudar nem
+  desligar). Toda chamada com a mesma chave
   lança `UNBOX_RATE_LIMITED` sem ir à rede, porque as chamadas bloqueadas também podem contar e
   esticar o bloqueio. Quem estava na fila do `maxRequestsPerSecond` também cai. **Não repita**: no
   build, deixe a página falhar ou use o dado de reserva; em produção, mostre o erro.

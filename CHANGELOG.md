@@ -4,7 +4,8 @@
 
 **Nada quebrou.** Os exports e as assinaturas de 0.5.0 continuam no lugar: atualizar é só o
 `npm install`. Os campos e os códigos novos são aditivos, e sem `maxRequestsPerSecond` não há fila.
-Mudou um comportamento, na seleção enxuta: veja o último item.
+Mudaram dois comportamentos, os dois nos últimos itens: a seleção enxuta e a medição do formato
+antes da primeira mutação. O segundo só afeta quem usa o SDK sem fixar o `authScheme`.
 
 - **O bloqueio da API virou `UNBOX_RATE_LIMITED`.** A API de parceiros bloqueia a api key por ~1 min
   quando ela passa de 600 chamadas por minuto, e o bloqueio vale para todas as lojas do parceiro.
@@ -15,7 +16,8 @@ Mudou um comportamento, na seleção enxuta: veja o último item.
     tentar de novo, no `gql()` e no `signIn()`. A mensagem original fica (`403 Forbidden`).
   - Novos exports: `isRateLimited(err)` e `UNBOX_RATE_LIMITED`.
 - **Portão de 60 s.** Depois do primeiro bloqueio, o processo não chama a rede com a mesma chave por
-  60 s: toda chamada lança `UNBOX_RATE_LIMITED` na hora.
+  60 s: toda chamada lança `UNBOX_RATE_LIMITED` na hora. O tempo é fixo, sem opção para mudar nem
+  desligar.
 - **`maxRequestsPerSecond` e `maxQueueWaitMs`** em `UnboxConfig` e em `connectUnboxStore`. O
   primeiro é um teto de chamadas por segundo no processo, contando o `signIn` e cada tentativa de
   formato. O segundo é a espera máxima na fila (padrão 20 s); passada, a chamada lança
@@ -36,6 +38,15 @@ Mudou um comportamento, na seleção enxuta: veja o último item.
   - Antes, um timeout da consulta completa era repetido com a enxuta, e a espera total chegava a
     30 s.
   - Agora o erro sobe direto, como os de sessão.
+- **Mudança de comportamento, só sem `authScheme`: a medição do formato antes da primeira mutação
+  não engole mais bloqueio, fila estourada nem timeout.**
+  - Sem `authScheme`, o SDK faz uma consulta leve (`shopBySlug`) antes da primeira mutação do
+    processo, para medir o formato do `Authorization`.
+  - Antes, qualquer erro dela era ignorado e a mutação saía em seguida.
+  - Agora, se essa consulta toma `UNBOX_RATE_LIMITED`, `UNBOX_QUEUE_TIMEOUT` ou timeout, o erro sobe
+    e a mutação não é enviada.
+  - Quem fixa `authScheme` (a CLI e o template das lojas fixam `"raw"`) nunca faz essa medição e não
+    é afetado.
 
 ### v0.5.0 — a frequência da assinatura vai para o carrinho
 
