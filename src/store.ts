@@ -40,6 +40,10 @@ export interface UnboxCredentials {
   /** Formato FIXO do Authorization (`"raw"` = token puro). Vazio: o client mede e memoriza o
    *  formato, como sempre fez. Ver `UnboxConfig.authScheme`. */
   authScheme?: "raw" | "bearer";
+  /** Teto de requisições por segundo do processo, signIn incluído. Ver `UnboxConfig.maxRequestsPerSecond`. */
+  maxRequestsPerSecond?: number;
+  /** Espera máxima na fila do teto (ms). Default: 20000. Ver `UnboxConfig.maxQueueWaitMs`. */
+  maxQueueWaitMs?: number;
 }
 
 /** Onde guardar o token entre processos. Sem isso, o cache é o da instância (por lambda). */
@@ -132,6 +136,8 @@ export function connectUnboxStore(
       language: cfg.language,
       timeoutMs: cfg.timeoutMs,
       authScheme: cfg.authScheme,
+      maxRequestsPerSecond: cfg.maxRequestsPerSecond,
+      maxQueueWaitMs: cfg.maxQueueWaitMs,
     });
     const token = await client.signIn(cfg.user, cfg.pass);
     const claims = shopClaimsFromToken(token);
@@ -178,6 +184,8 @@ export function connectUnboxStore(
       language: cfg.language,
       timeoutMs: cfg.timeoutMs,
       authScheme: cfg.authScheme,
+      maxRequestsPerSecond: cfg.maxRequestsPerSecond,
+      maxQueueWaitMs: cfg.maxQueueWaitMs,
     });
     client.setToken(c.token);
     return client;
