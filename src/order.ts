@@ -3,6 +3,8 @@
 // já importa o de loja: se o de loja importasse o logado, fecharia um ciclo de módulos, e constante
 // dentro de ciclo pode ser lida antes de existir.
 
+import { isNoRetryError } from "./rate-limit.js";
+
 /** Quebra do total do pedido (Subtotal, Frete, Descontos). Pedido pelo `amount`: o `displayAmount`
  *  no contexto de cliente já veio "R$NaN,undefined", e quem exibe formata a partir do número. */
 export const DETAILED_SUMMARY = " itemTotal{amount} fulfillmentTotal{amount} discountTotal{amount}";
@@ -29,6 +31,9 @@ export async function withLeanSelection<T>(rotulo: string, rica: () => Promise<T
     return await rica();
   } catch (e) {
     if (isSessionError(e)) throw e;
+    // Bloqueio da API, fila estourada e prazo vencido não são recusa da seleção: a enxuta seria mais
+    // uma chamada contra a chave bloqueada, ou mais uma espera na fila depois da primeira.
+    if (isNoRetryError(e)) throw e;
     console.error(JSON.stringify({
       tag: "[unbox]",
       aviso: `${rotulo}: a seleção completa foi recusada, repetindo com a enxuta`,
